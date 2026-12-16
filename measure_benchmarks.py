@@ -1,277 +1,262 @@
 """
-measure_benchmarks.py
-Runs thorough latency benchmarking and validation testing on Tier-1 and Tier-2 models.
-Measures:
-- Tier-1 per-packet latency (median, mean, p90, p95, p99, min, max)
-- Tier-1 throughput (QPS)
-- Tier-2 per-event latency with and without TreeSHAP
-- Precision, Recall, False Positive Rate (FPR), F1 Score, Accuracy on benchmark dataset
+measure_benchmarks.py — Vespera IDS
+Reproducible latency and accuracy benchmarking on REAL held-out datasets:
+  1. CIRA-CIC-DoHBrw-2020 (dhoogla/cicdohbrw2020): 128,000 held-out DoH flows
+     from L2-BenignDoH-MaliciousDoH.parquet (zero overlap with 140,661 train).
+  2. Plaintext DNS Tunneling Dataset (saurabhshahane/dns-tunneling-queries-classification):
+     5,000 disjoint held-out FQDN queries from validating.csv / golden_validation.parquet.
+
+No synthetic accuracy datasets are used.
 """
 
+from __future__ import annotations
+
+import json
 import time
-import numpy as np
 from pathlib import Path
-from sklearn.metrics import precision_score, recall_score, confusion_matrix, f1_score, accuracy_score
+from typing import Any, Dict
 
+import numpy as np
+import pandas as pd
+from sklearn.metrics import (
+    accuracy_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+)
+
+from cira_pipeline import (
+    CiraTier1Classifier,
+    CiraTier2Classifier,
+    DEFAULT_CIRA_T1_MODEL,
+    DEFAULT_CIRA_T2_MODEL,
+    evaluate_cira_models,
+    load_cira_splits,
+)
 from config import get_config
-from tier1_triage import Tier1Classifier, extract_stateless_features, FEATURE_NAMES as T1_FEATURES
-from tier2_analysis import Tier2Classifier, extract_stateful_features, compute_ngram_score, FEATURE_NAMES as T2_FEATURES
-from state_cache import StateCache
+from prepare_and_train import (
+    _load_query_csv,
+    download_plaintext_dataset,
+    extract_plaintext_features,
+)
+from tier1_triage import (
+    FEATURE_NAMES as T1_FEATURES,
+    Tier1Classifier,
+    extract_stateless_features,
+)
+from tier2_analysis import (
+    FEATURE_NAMES as T2_FEATURES,
+    Tier2Classifier,
+)
 
-def benchmark_tier1_latency(n_samples=50000, warmup=1000):
-    clf = Tier1Classifier()
-    assert clf.is_fitted, "Tier 1 classifier not fitted!"
 
-    rng = np.random.default_rng(seed=42)
-    sample_domains = [
-        "google.com",
-        "cloudflare.com",
-        "a1b2c3d4e5.tunnel.evil.com",
-        "dGhpcyBpcyBhIHRlc3Q.exfil.xyz",
-        "vpn.corporate-network.internal",
-        "rnd7h2xp91mzqavl.c2.malware.ru",
-        "microsoft.com",
-        "github.com",
-        "portal.azure.com",
-        "0123456789abcdef0123456789abcdef.dnstunnel.attacker.org"
-    ]
-
-    # Pre-generate test data
-    test_queries = []
-    for _ in range(n_samples + warmup):
-        domain = rng.choice(sample_domains)
-        # add random hex prefix to some
-        if rng.random() > 0.5:
-            prefix = "".join(rng.choice(list("0123456789abcdef"), size=rng.integers(8, 32)))
-            domain = f"{prefix}.{domain}"
-        test_queries.append((domain, rng.choice(["A", "TXT", "CNAME", "AAAA"])))
-
-    # Warmup
-    for i in range(warmup):
-        domain, rtype = test_queries[i]
-        feat = extract_stateless_features(domain, rtype)
-        clf.predict_proba(feat)
-
-    # Measure Feature Extraction alone
-    feat_latencies = []
-    for i in range(warmup, warmup + n_samples):
-        domain, rtype = test_queries[i]
-        t0 = time.perf_counter()
-        feat = extract_stateless_features(domain, rtype)
-        feat_latencies.append((time.perf_counter() - t0) * 1000)
-
-    # Measure Inference alone
-    pre_feats = [extract_stateless_features(test_queries[i][0], test_queries[i][1]) for i in range(warmup, warmup + n_samples)]
-    inf_latencies = []
-    for feat in pre_feats:
-        t0 = time.perf_counter()
-        clf.predict_proba(feat)
-        inf_latencies.append((time.perf_counter() - t0) * 1000)
-
-    # Measure End-to-End per-packet latency
-    e2e_latencies = []
-    for i in range(warmup, warmup + n_samples):
-        domain, rtype = test_queries[i]
-        t0 = time.perf_counter()
-        feat = extract_stateless_features(domain, rtype)
-        clf.predict_proba(feat)
-        e2e_latencies.append((time.perf_counter() - t0) * 1000)
-
-    e2e_arr = np.array(e2e_latencies)
-    feat_arr = np.array(feat_latencies)
-    inf_arr = np.array(inf_latencies)
-
-    results = {
-        "n_samples": n_samples,
-        "feature_extraction": {
-            "mean_ms": float(np.mean(feat_arr)),
-            "median_ms": float(np.median(feat_arr)),
-            "p90_ms": float(np.percentile(feat_arr, 90)),
-            "p99_ms": float(np.percentile(feat_arr, 99)),
-        },
-        "model_inference": {
-            "mean_ms": float(np.mean(inf_arr)),
-            "median_ms": float(np.median(inf_arr)),
-            "p90_ms": float(np.percentile(inf_arr, 90)),
-            "p99_ms": float(np.percentile(inf_arr, 99)),
-        },
-        "end_to_end": {
-            "mean_ms": float(np.mean(e2e_arr)),
-            "median_ms": float(np.median(e2e_arr)),
-            "p90_ms": float(np.percentile(e2e_arr, 90)),
-            "p95_ms": float(np.percentile(e2e_arr, 95)),
-            "p99_ms": float(np.percentile(e2e_arr, 99)),
-            "min_ms": float(np.min(e2e_arr)),
-            "max_ms": float(np.max(e2e_arr)),
-            "throughput_qps": float(1000.0 / np.mean(e2e_arr)),
-        }
-    }
-    return results
-
-def benchmark_tier2_latency(n_samples=500, warmup=20):
-    clf = Tier2Classifier()
-    assert clf.is_fitted, "Tier 2 classifier not fitted!"
-
-    rng = np.random.default_rng(seed=42)
-
-    # Warmup
-    for _ in range(warmup):
-        feat = {
-            "fqdn_length": 45,
-            "subdomain_count": 3,
-            "shannon_entropy": 3.8,
-            "numeric_alpha_ratio": 0.4,
-            "record_type_heterogeneity": 0.6,
-            "payload_variance": 120.0,
-            "ngram_transition_score": 1.2,
-            "unique_ip_concurrency": 4.0,
-        }
-        event = {"stateful_features": feat, "event_id": "warmup", "tier2_mode": "TRIAGE"}
-        clf.evaluate(event)
-
-    latencies_with_shap = []
-    latencies_without_shap = []
-
-    for _ in range(n_samples):
-        # Sample malicious-leaning to trigger SHAP explanation
-        feat = {
-            "fqdn_length": float(rng.uniform(30, 200)),
-            "subdomain_count": float(rng.integers(1, 8)),
-            "shannon_entropy": float(rng.uniform(3.2, 4.5)),
-            "numeric_alpha_ratio": float(rng.uniform(0.1, 0.8)),
-            "record_type_heterogeneity": float(rng.uniform(0.4, 0.9)),
-            "payload_variance": float(rng.uniform(50.0, 300.0)),
-            "ngram_transition_score": float(rng.uniform(0.8, 2.5)),
-            "unique_ip_concurrency": float(rng.uniform(2.0, 8.0)),
-        }
-        event = {"stateful_features": feat, "event_id": "bench", "tier2_mode": "TRIAGE"}
-        t0 = time.perf_counter()
-        res = clf.evaluate(event)
-        dt = (time.perf_counter() - t0) * 1000
-        if res.get("shap_attributions"):
-            latencies_with_shap.append(dt)
-        else:
-            latencies_without_shap.append(dt)
-
-    arr_shap = np.array(latencies_with_shap) if latencies_with_shap else np.array([0.0])
-    arr_no_shap = np.array(latencies_without_shap) if latencies_without_shap else np.array([0.0])
-
+def _calc_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, Any]:
+    cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
+    tn, fp, fn, tp = cm.ravel()
     return {
-        "n_samples": n_samples,
-        "with_treeshap": {
-            "count": len(latencies_with_shap),
-            "mean_ms": float(np.mean(arr_shap)),
-            "median_ms": float(np.median(arr_shap)),
-            "p95_ms": float(np.percentile(arr_shap, 95)),
-            "p99_ms": float(np.percentile(arr_shap, 99)),
-        },
-        "without_treeshap": {
-            "count": len(latencies_without_shap),
-            "mean_ms": float(np.mean(arr_no_shap)),
-            "median_ms": float(np.median(arr_no_shap)),
-        }
+        "precision": float(precision_score(y_true, y_pred, zero_division=0)),
+        "recall": float(recall_score(y_true, y_pred, zero_division=0)),
+        "fpr": float(fp / max(1, fp + tn)),
+        "f1_score": float(f1_score(y_true, y_pred, zero_division=0)),
+        "accuracy": float(accuracy_score(y_true, y_pred)),
+        "tp": int(tp),
+        "fp": int(fp),
+        "tn": int(tn),
+        "fn": int(fn),
     }
 
-def evaluate_accuracy_metrics(n_samples=10000):
+
+def benchmark_plaintext_dns(n_latency_samples: int = 10_000) -> Dict[str, Any]:
     """
-    Evaluates both Tier-1 and Tier-2 models across synthetic + benchmark distributions.
-    Computes Precision, Recall, FPR, F1, Accuracy, and Confusion Matrix.
+    Benchmark Tier-1 and Tier-2 on the held-out plaintext DNS validating.csv
+    (N=5,000 real unseen FQDN queries).
     """
-    rng = np.random.default_rng(seed=42)
-    n_half = n_samples // 2
+    cfg = get_config()
+    _, val_csv = download_plaintext_dataset(Path("data/raw"))
+    val_domains, y_val = _load_query_csv(val_csv)
 
-    # Benign distribution: legitimate domains (Alexa/Tranco top domains + internal corporate)
-    benign_fqdn_len = rng.integers(8, 25, n_half)
-    benign_subdomains = rng.integers(0, 2, n_half)
-    benign_entropy = rng.uniform(1.8, 3.2, n_half)
-    benign_num_alpha = rng.uniform(0.0, 0.1, n_half)
-
-    # Malicious tunneling distribution: DNS exfil/tunnels (C2, base32/64 payloads, high entropy)
-    tunnel_fqdn_len = rng.integers(40, 220, n_half)
-    tunnel_subdomains = rng.integers(2, 7, n_half)
-    tunnel_entropy = rng.uniform(3.5, 4.8, n_half)
-    tunnel_num_alpha = rng.uniform(0.2, 0.8, n_half)
-
-    X1_benign = np.column_stack([benign_fqdn_len, benign_subdomains, benign_entropy, benign_num_alpha])
-    X1_tunnel = np.column_stack([tunnel_fqdn_len, tunnel_subdomains, tunnel_entropy, tunnel_num_alpha])
-    X1 = np.vstack([X1_benign, X1_tunnel]).astype(np.float32)
-    y1 = np.array([0] * n_half + [1] * n_half)
+    golden_path = Path(cfg.promotion.golden_dataset_path)
+    if golden_path.exists():
+        gdf = pd.read_parquet(golden_path)
+        if len(gdf) == len(y_val) and set(T2_FEATURES).issubset(gdf.columns):
+            X1_val = gdf[T1_FEATURES].values.astype(np.float32)
+            X2_val = gdf[T2_FEATURES].values.astype(np.float32)
+            y_val = pd.to_numeric(gdf["label"]).astype(int).values
+            val_domains = gdf["query_name"].astype(str).to_numpy()
+        else:
+            X1_val, X2_val = extract_plaintext_features(val_domains, use_state_cache=True)
+    else:
+        X1_val, X2_val = extract_plaintext_features(val_domains, use_state_cache=True)
 
     clf1 = Tier1Classifier()
-    # Batch predict
-    probs1 = clf1._model.predict_proba(X1)[:, 1]
-    # Decision threshold 0.70 (standard triage promotion threshold from design doc)
-    preds1_triage = (probs1 >= 0.70).astype(int)
-    # Binary 0.50 threshold
-    preds1_50 = (probs1 >= 0.50).astype(int)
-
-    def calc_metrics(y_true, y_pred):
-        cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
-        tn, fp, fn, tp = cm.ravel()
-        prec = precision_score(y_true, y_pred, zero_division=0)
-        rec = recall_score(y_true, y_pred, zero_division=0)
-        fpr = fp / max(1, fp + tn)
-        f1 = f1_score(y_true, y_pred, zero_division=0)
-        acc = accuracy_score(y_true, y_pred)
-        return {
-            "precision": float(prec),
-            "recall": float(rec),
-            "fpr": float(fpr),
-            "f1_score": float(f1),
-            "accuracy": float(acc),
-            "tp": int(tp), "fp": int(fp), "tn": int(tn), "fn": int(fn)
-        }
-
-    m1_50 = calc_metrics(y1, preds1_50)
-    m1_triage = calc_metrics(y1, preds1_triage)
-
-    # Tier-2 Evaluation (8 features: 4 base + 4 stateful)
-    benign_rec_het = rng.uniform(0.0, 0.2, n_half)
-    benign_p_var = rng.uniform(0.5, 5.0, n_half)
-    benign_ngram = rng.uniform(0.05, 0.4, n_half)
-    benign_ip = rng.uniform(1.0, 1.5, n_half)
-
-    tunnel_rec_het = rng.uniform(0.6, 1.0, n_half)
-    tunnel_p_var = rng.uniform(40.0, 250.0, n_half)
-    tunnel_ngram = rng.uniform(0.9, 2.5, n_half)
-    tunnel_ip = rng.uniform(3.0, 8.0, n_half)
-
-    X2_benign = np.column_stack([X1_benign, benign_rec_het, benign_p_var, benign_ngram, benign_ip])
-    X2_tunnel = np.column_stack([X1_tunnel, tunnel_rec_het, tunnel_p_var, tunnel_ngram, tunnel_ip])
-    X2 = np.vstack([X2_benign, X2_tunnel]).astype(np.float32)
-    y2 = np.array([0] * n_half + [1] * n_half)
-
     clf2 = Tier2Classifier()
-    probs2 = clf2._model.predict_proba(X2)[:, 1]
-    preds2 = (probs2 >= 0.50).astype(int)
-    m2 = calc_metrics(y2, preds2)
+    assert clf1.is_fitted, "Plaintext Tier-1 model is not fitted. Run prepare_and_train.py first."
+    assert clf2.is_fitted, "Plaintext Tier-2 model is not fitted. Run prepare_and_train.py first."
+
+    # --- Accuracy metrics on all 5,000 held-out queries ---
+    t0 = time.perf_counter()
+    p1 = clf1._model.predict_proba(X1_val)[:, 1]
+    t1_batch_ms = (time.perf_counter() - t0) * 1000.0
+
+    t0 = time.perf_counter()
+    p2 = clf2._model.predict_proba(X2_val)[:, 1]
+    t2_batch_ms = (time.perf_counter() - t0) * 1000.0
+
+    fast_track = p1 >= cfg.tier1.p_fasttrack_min
+    suspicious = (p1 >= cfg.tier1.p_benign_max) & (~fast_track)
+    combined = (fast_track | (suspicious & (p2 >= 0.50))).astype(int)
+
+    # --- Single-packet latency on real held-out domains ---
+    rng = np.random.default_rng(seed=42)
+    sample_idx = rng.integers(0, len(val_domains), size=n_latency_samples)
+    warmup = min(500, len(val_domains))
+    for i in range(warmup):
+        clf1.predict_proba(extract_stateless_features(str(val_domains[i]), "A"))
+
+    feat_lat, inf_lat, e2e_lat = [], [], []
+    for idx in sample_idx:
+        q = str(val_domains[idx])
+        t0 = time.perf_counter()
+        feat = extract_stateless_features(q, "A")
+        t1 = time.perf_counter()
+        clf1.predict_proba(feat)
+        t2 = time.perf_counter()
+        feat_lat.append((t1 - t0) * 1000.0)
+        inf_lat.append((t2 - t1) * 1000.0)
+        e2e_lat.append((t2 - t0) * 1000.0)
+
+    # --- Tier-2 + TreeSHAP latency on real validation events ---
+    t2_shap_lat, t2_noshap_lat = [], []
+    t2_sample_idx = rng.choice(len(X2_val), size=min(500, len(X2_val)), replace=False)
+    for idx in t2_sample_idx:
+        feat = {k: float(X2_val[idx, j]) for j, k in enumerate(T2_FEATURES)}
+        event = {"stateful_features": feat, "event_id": "bench", "tier2_mode": "TRIAGE"}
+        t0 = time.perf_counter()
+        res = clf2.evaluate(event)
+        dt = (time.perf_counter() - t0) * 1000.0
+        if res.get("shap_attributions"):
+            t2_shap_lat.append(dt)
+        else:
+            t2_noshap_lat.append(dt)
+
+    feat_arr = np.array(feat_lat)
+    inf_arr = np.array(inf_lat)
+    e2e_arr = np.array(e2e_lat)
+    shap_arr = np.array(t2_shap_lat) if t2_shap_lat else np.array([0.0])
+    noshap_arr = np.array(t2_noshap_lat) if t2_noshap_lat else np.array([0.0])
 
     return {
-        "tier1_50": m1_50,
-        "tier1_triage": m1_triage,
-        "tier2": m2,
+        "dataset": "saurabhshahane/dns-tunneling-queries-classification (validating.csv)",
+        "n_test": int(len(y_val)),
+        "accuracy": {
+            "tier1_50": _calc_metrics(y_val, (p1 >= 0.50).astype(int)),
+            "tier1_triage": _calc_metrics(y_val, (p1 >= cfg.tier1.p_benign_max).astype(int)),
+            "tier2": _calc_metrics(y_val, (p2 >= 0.50).astype(int)),
+            "combined_two_tier": _calc_metrics(y_val, combined),
+        },
+        "latency_tier1": {
+            "feature_extraction_median_ms": float(np.median(feat_arr)),
+            "feature_extraction_mean_ms": float(np.mean(feat_arr)),
+            "inference_median_ms": float(np.median(inf_arr)),
+            "inference_mean_ms": float(np.mean(inf_arr)),
+            "e2e_median_ms": float(np.median(e2e_arr)),
+            "e2e_mean_ms": float(np.mean(e2e_arr)),
+            "e2e_p99_ms": float(np.percentile(e2e_arr, 99)),
+            "unbatched_qps": float(1000.0 / max(1e-9, np.mean(e2e_arr))),
+            "batched_qps": float(len(y_val) / max(1e-9, t1_batch_ms / 1000.0)),
+        },
+        "latency_tier2": {
+            "with_treeshap_count": len(t2_shap_lat),
+            "with_treeshap_median_ms": float(np.median(shap_arr)),
+            "with_treeshap_p99_ms": float(np.percentile(shap_arr, 99)),
+            "without_treeshap_count": len(t2_noshap_lat),
+            "without_treeshap_median_ms": float(np.median(noshap_arr)),
+            "batched_eps": float(len(y_val) / max(1e-9, t2_batch_ms / 1000.0)),
+        },
     }
 
+
+def benchmark_cira_doh(n_latency_samples: int = 2_000) -> Dict[str, Any]:
+    """
+    Benchmark CIRA-CIC-DoHBrw-2020 Two-Tier DoH pipeline on all 128,000
+    held-out DoH flows (zero overlap with 140,661 training flows).
+    """
+    splits = load_cira_splits()
+    clf1 = CiraTier1Classifier(DEFAULT_CIRA_T1_MODEL)
+    clf2 = CiraTier2Classifier(DEFAULT_CIRA_T2_MODEL)
+
+    if not clf1.is_fitted:
+        clf1.train(splits["X1_train"], splits["y_train"])
+        clf1.save_model(DEFAULT_CIRA_T1_MODEL)
+    if not clf2.is_fitted:
+        clf2.train(splits["X2_train"], splits["y_train"])
+        clf2.save_model(DEFAULT_CIRA_T2_MODEL)
+
+    eval_res = evaluate_cira_models(clf1, clf2, splits)
+
+    # Single-flow latency on real held-out CIRA flows
+    X1_te = splits["X1_test"]
+    X2_te = splits["X2_test"]
+    rng = np.random.default_rng(seed=42)
+    sample_idx = rng.choice(len(X1_te), size=min(n_latency_samples, len(X1_te)), replace=False)
+
+    for i in range(min(100, len(X1_te))):
+        clf1.predict_proba(X1_te[i])
+
+    t1_single_lat = []
+    for idx in sample_idx:
+        row = X1_te[idx]
+        t0 = time.perf_counter()
+        clf1.predict_proba(row)
+        t1_single_lat.append((time.perf_counter() - t0) * 1000.0)
+
+    t2_shap_lat, t2_noshap_lat = [], []
+    t2_idx = rng.choice(len(X2_te), size=min(500, len(X2_te)), replace=False)
+    for idx in t2_idx:
+        row = X2_te[idx]
+        t0 = time.perf_counter()
+        res = clf2.evaluate_single(row, compute_shap=True)
+        dt = (time.perf_counter() - t0) * 1000.0
+        if res["shap_attributions"]:
+            t2_shap_lat.append(dt)
+        else:
+            t2_noshap_lat.append(dt)
+
+    t1_arr = np.array(t1_single_lat)
+    shap_arr = np.array(t2_shap_lat) if t2_shap_lat else np.array([0.0])
+    noshap_arr = np.array(t2_noshap_lat) if t2_noshap_lat else np.array([0.0])
+
+    return {
+        "dataset": "CIRA-CIC-DoHBrw-2020 (dhoogla/cicdohbrw2020 L2-BenignDoH-MaliciousDoH.parquet)",
+        **eval_res,
+        "latency_tier1": {
+            "single_flow_median_ms": float(np.median(t1_arr)),
+            "single_flow_mean_ms": float(np.mean(t1_arr)),
+            "single_flow_p99_ms": float(np.percentile(t1_arr, 99)),
+            "unbatched_qps": float(1000.0 / max(1e-9, np.mean(t1_arr))),
+            "batched_qps": eval_res["batch_throughput"]["tier1_qps"],
+        },
+        "latency_tier2": {
+            "with_treeshap_count": len(t2_shap_lat),
+            "with_treeshap_median_ms": float(np.median(shap_arr)),
+            "with_treeshap_p99_ms": float(np.percentile(shap_arr, 99)),
+            "without_treeshap_count": len(t2_noshap_lat),
+            "without_treeshap_median_ms": float(np.median(noshap_arr)),
+            "batched_eps": eval_res["batch_throughput"]["tier2_eps"],
+        },
+    }
+
+
 if __name__ == "__main__":
-    print("=" * 60)
-    print("RUNNING TIER-1 INFERENCE LATENCY BENCHMARK (N=50,000)")
-    print("=" * 60)
-    t1_res = benchmark_tier1_latency(n_samples=50000, warmup=1000)
-    print("Feature Extraction:", t1_res["feature_extraction"])
-    print("Model Inference   :", t1_res["model_inference"])
-    print("End-to-End        :", t1_res["end_to_end"])
+    print("=" * 70)
+    print("1. CIRA-CIC-DoHBrw-2020 REAL BENCHMARK (N = 128,000 HELD-OUT FLOWS)")
+    print("=" * 70)
+    cira_res = benchmark_cira_doh()
+    print(json.dumps(cira_res, indent=2))
 
-    print("\n" + "=" * 60)
-    print("RUNNING TIER-2 DEEP ANALYSIS BENCHMARK (N=500)")
-    print("=" * 60)
-    t2_res = benchmark_tier2_latency(n_samples=500, warmup=20)
-    print("Tier-2 with TreeSHAP   :", t2_res["with_treeshap"])
-    print("Tier-2 without TreeSHAP:", t2_res["without_treeshap"])
-
-    print("\n" + "=" * 60)
-    print("RUNNING CLASSIFICATION ACCURACY / RECALL / FPR EVALUATION (N=10,000)")
-    print("=" * 60)
-    acc_res = evaluate_accuracy_metrics(n_samples=10000)
-    print("Tier-1 (thresh 0.50):", acc_res["tier1_50"])
-    print("Tier-1 (thresh 0.70):", acc_res["tier1_triage"])
-    print("Tier-2              :", acc_res["tier2"])
+    print("\n" + "=" * 70)
+    print("2. PLAINTEXT DNS REAL BENCHMARK (N = 5,000 HELD-OUT QUERIES)")
+    print("=" * 70)
+    dns_res = benchmark_plaintext_dns()
+    print(json.dumps(dns_res, indent=2))

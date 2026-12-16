@@ -7,3 +7,6 @@ redis
 python-dotenv
 matplotlib
 pandas
+scikit-learn
+pyarrow
+kaggle

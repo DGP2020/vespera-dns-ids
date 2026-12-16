@@ -355,7 +355,28 @@ class PerformanceGate:
                 logger.warning("Validation dataset missing columns: %s", missing)
                 return None, None
             X = df[feat_cols].values.astype(np.float32)
-            y = (df[label_col] == "CONFIRMED_CRITICAL").astype(int).values
+            raw_labels = df[label_col]
+            numeric_labels = pd.to_numeric(raw_labels, errors="coerce")
+            if not numeric_labels.isna().all():
+                y = (numeric_labels.fillna(0).values > 0).astype(int)
+            else:
+                positive_tokens = {
+                    "confirmed_critical",
+                    "verified_critical",
+                    "malicious",
+                    "tunnel",
+                    "tunneling",
+                    "1",
+                    "true",
+                }
+                y = (
+                    raw_labels.astype(str)
+                    .str.strip()
+                    .str.lower()
+                    .isin(positive_tokens)
+                    .astype(int)
+                    .values
+                )
             return X, y
         except Exception:  # noqa: BLE001
             logger.exception("Failed to load validation dataset from %s", path)

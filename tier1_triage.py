@@ -333,10 +333,11 @@ class Tier1Classifier:
         if self._model is None:
             self._load_or_init_model()
 
-        # Scale positive weight to boost recall on imbalanced datasets
+        # Scale positive weight only when malicious samples are the minority class
+        # so we boost recall without ever down-weighting positive detections.
         n_benign = int(np.sum(y == 0))
         n_malicious = int(np.sum(y == 1))
-        scale_pos_weight = n_benign / max(1, n_malicious)
+        scale_pos_weight = max(1.0, n_benign / max(1, n_malicious))
         self._model.set_params(scale_pos_weight=scale_pos_weight)
 
         fit_kwargs: dict = {}

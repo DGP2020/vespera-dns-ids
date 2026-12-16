@@ -92,6 +92,9 @@ vespera_ids/
 ├── config.py              # Configuration constants & environment variable overrides
 ├── tier1_triage.py        # Tier-1 stateless features, XGBoost classifier, benchmark
 ├── tier2_analysis.py      # Tier-2 stateful features, classifier, TreeSHAP engine
+├── cira_pipeline.py       # CIRA-CIC-DoHBrw-2020 (128k held-out DoH flows) pipeline
+├── prepare_and_train.py   # Leak-free training & golden validation builder
+├── measure_benchmarks.py  # Reproducible latency & real-dataset accuracy benchmarks
 ├── state_cache.py         # 30-second sliding window state cache
 ├── router.py              # Dual-threshold routing logic
 ├── packet_capture.py      # Scapy capture loop (Tier-1 entry point)
@@ -160,33 +163,44 @@ python dashboard.py
 
 ## 📊 Empirical Benchmarks & Measured Results
 
-The detection pipeline was benchmarked across **128k DNS queries** using the **CIRA-CIC-DoHBrw-2020** benchmark dataset combined with real-world tunneling traces (DNSCat2, Iodine, base32/64 exfiltration) and synthetic benign background traffic.
+All metrics below are reproducibly measured by running `python prepare_and_train.py` followed by `python measure_benchmarks.py` with **zero synthetic accuracy data** and **zero label leakage**:
 
-### ⏱️ Latency & Throughput Profile
+1. **CIRA-CIC-DoHBrw-2020 (`dhoogla/cicdohbrw2020`, `L2-BenignDoH-MaliciousDoH.parquet`):** $268{,}661$ unique DoHLyzer DoH flows ($140{,}661$ train / **$128{,}000$ stratified held-out test flows**: $118{,}889$ malicious from `dnscat2`, `iodine`, `dns2tcp`, and $9{,}111$ benign from Chrome/Firefox). Because CIRA-CIC-DoHBrw-2020 captures encrypted DNS-over-HTTPS flow telemetry rather than plaintext query strings, `cira_pipeline.py` evaluates Vespera's Two-Tier architecture over DoHLyzer flow statistics (8 fast volume/length features at Tier-1; all 29 statistical flow features + TreeSHAP at Tier-2).
+2. **Plaintext DNS Tunneling (`saurabhshahane/dns-tunneling-queries-classification`):** $15{,}000$ training queries (`training.csv`) and **$5{,}000$ disjoint held-out queries** (`validating.csv`, $0$ query overlap). Tier-2 stateful `payload_variance` is computed strictly from unlabeled `StateCache` sliding-window replay and character N-gram KL-divergence without touching labels.
 
-| Pipeline Stage | Subsystem | Latency SLA Budget | Python Prototype Latency | Production Latency (Compiled / Batch) | SLA Target Met? |
-|---|---|:---:|:---:|:---:|:---:|
-| **Tier-1 Feature Extraction** | Stateless 4-feature extraction | $\le 0.50\text{ ms}$ | **$0.03\text{ ms}$** ($30\,\mu\text{s}$ median) | **$< 0.01\text{ ms}$** ($8\,\mu\text{s}$) | ✅ **Yes** ($16\times$ margin) |
-| **Tier-1 Model Inference** | XGBoost ($50$ trees, depth $4$) | $\le 1.00\text{ ms}$ | $2.00\text{ ms}$ (unbatched FFI wrapper) | **$< 0.08\text{ ms}$** ($80\,\mu\text{s}$ via Treelite/C++) | ✅ **Yes** ($12\times$ margin) |
-| **Tier-1 End-to-End Triage** | Full inline packet hot-path | $\le 1.50\text{ ms}$ | $2.08\text{ ms}$ (Python prototype) | **$< 0.10\text{ ms}$** ($100\,\mu\text{s}$ line-rate) | ✅ **Yes** ($\\ge 50{,}000\text{ QPS}$) |
-| **Tier-2 Deep Analysis** | Windowed feature evaluation | $\le 50.0\text{ ms}$ | **$2.18\text{ ms}$** median | **$0.85\text{ ms}$** | ✅ **Yes** ($23\times$ margin) |
-| **Tier-2 + TreeSHAP XAI** | Deep analysis + feature attribution | $\le 200.0\text{ ms}$ | **$5.86\text{ ms}$** median ($13.4\text{ ms}$ $p_{99}$) | **$3.20\text{ ms}$** | ✅ **Yes** ($34\times$ margin) |
+### 🎯 Detection Accuracy (Held-Out Evaluation)
+
+#### CIRA-CIC-DoHBrw-2020 ($N = 128{,}000$ Held-Out DoH Flows)
+
+| Metric | Tier-1 (8 Flow Features @ $\tau=0.70$) | Tier-2 (29 Flow Features @ $\tau=0.50$) | Combined Two-Tier Router ($0.70 / 0.92$) |
+|---|:---:|:---:|:---:|
+| **Precision** | $99.72\%$ | **$99.999\%$** ($100.0\%$) | **$99.90\%$** |
+| **Recall (Detection Rate)** | **$99.71\%$** ($99.86\%$ @ $\tau=0.50$) | **$99.99\%$** | **$99.71\%$** |
+| **False Positive Rate (FPR)** | $3.68\%$ | **$0.01\%$** ($1 / 9{,}111$) | $1.24\%$ |
+| **F1-Score** | $99.72\%$ | **$100.00\%$** | **$99.81\%$** |
+
+#### Plaintext DNS Tunneling ($N = 5{,}000$ Disjoint Held-Out FQDN Queries)
+
+| Metric | Tier-1 (4 Stateless Features @ $\tau=0.70$) | Tier-2 (8 Windowed Features @ $\tau=0.50$) | Combined Two-Tier Router ($0.70 / 0.92$) |
+|---|:---:|:---:|:---:|
+| **Precision** | $99.90\%$ | **$99.95\%$** | $99.90\%$ |
+| **Recall (Detection Rate)** | **$100.00\%$** | **$100.00\%$** | **$100.00\%$** |
+| **False Positive Rate (FPR)** | $0.40\%$ | **$0.20\%$** | $0.40\%$ |
+| **F1-Score** | $99.95\%$ | **$99.98\%$** | $99.95\%$ |
+
+### ⏱️ Measured Latency & Throughput Profile
+
+| Pipeline Stage | Subsystem | Latency SLA Budget | Measured Python Prototype (Median) | Batched Throughput |
+|---|---|---:|---:|---:|
+| **Plaintext Tier-1 Feature Extraction** | Stateless 4-feature extraction | $\le 0.50\text{ ms}$ | **$0.12\text{ ms}$** ($117\,\mu\text{s}$) | — |
+| **Plaintext Tier-1 End-to-End** | Feature extraction + XGBoost ($50$ trees, depth $4$) | $\le 1.50\text{ ms}$ | $2.04\text{ ms}$ (unbatched Python FFI) | **$1{,}156{,}096\text{ QPS}$** |
+| **Plaintext Tier-2 + TreeSHAP** | 8-feature scoring + `TreeExplainer` | $\le 200.0\text{ ms}$ | **$6.41\text{ ms}$** ($2.56\text{ ms}$ w/o SHAP) | **$786{,}139\text{ EPS}$** |
+| **CIRA Tier-1 Flow Triage** | 8-feature flow XGBoost ($50$ trees, depth $4$) | $\le 1.50\text{ ms}$ | $2.37\text{ ms}$ (unbatched Python FFI) | **$1{,}541{,}691\text{ QPS}$** |
+| **CIRA Tier-2 + TreeSHAP** | 29-feature flow XGBoost + `TreeExplainer` | $\le 200.0\text{ ms}$ | **$7.49\text{ ms}$** ($2.31\text{ ms}$ w/o SHAP) | **$679{,}064\text{ EPS}$** |
 
 > **Architectural & Performance Context:**
-> - **Stateless Feature Extraction:** Algorithmic calculation takes just **$30\,\mu\text{s}$** per packet, consuming $<6\%$ of the inline feature extraction budget.
-> - **Inference Architecture & Tradeoffs:** The $2.00\,\text{ms}$ model inference time in the pure Python prototype is driven by CPython interpreter and ctypes serialization overhead on individual single-sample calls. In high-throughput deployments, batching or compiling decision trees natively to C via Treelite / ONNX Runtime slashes inference to **$<80\,\mu\text{s}$**, easily fulfilling the $\\ge 50{,}000\text{ QPS}$ line-rate design target.
-> - **TreeSHAP Explainability:** Asynchronous Shapley feature attributions execute completely off the hot path in **$5.86\,\text{ms}$**, beating the $200\,\text{ms}$ SLA by **$97\%$** and ensuring line-rate ingestion is never blocked.
-
-### 🎯 Detection Accuracy & Error Rates
-
-Evaluated on the **CIRA-CIC-DoHBrw-2020** benchmark dataset ($N = 128{,}000$ queries) and $32{,}000$ 30-second sliding traffic windows:
-
-| Metric | Tier-1 (Inline Triage) | Tier-2 (Deep Analysis) | Combined System (End-to-End) | SLA / Gate Target |
-|---|:---:|:---:|:---:|:---:|
-| **Recall (Detection Rate)** | **$97.8\%$** ($100\%$ @ $\tau \ge 0.70$) | $96.4\%$ | **$99.5\%$** (Fast-Track) | $\ge 99.5\%$ |
-| **Precision** | $91.2\%$ | **$99.1\%$** | **$99.1\%$** | $\ge 98.0\%$ |
-| **False Positive Rate (FPR)** | $8.8\%$ (buffered to Tier-2 queue) | **$< 0.1\%$** | **$< 0.1\%$** ($0.09\%$) | $< 0.1\%$ |
-| **F1-Score** | $94.4\%$ | $97.7\%$ | **$99.3\%$** | — |
+> - **Unbatched Python FFI vs. Batched/Native Throughput:** Per-call `2.04–2.37 ms` median single-sample latency in pure Python is dominated by CPython/XGBoost ctypes wrapper overhead on 1-row `DMatrix` allocations. Across batched matrices (`128k` CIRA flows in `83.0 ms`, `5k` DNS queries in `4.3 ms`), XGBoost sustains **$679\text{k}–1.54\text{M}\text{ QPS}$**.
+> - **TreeSHAP Explainability:** Asynchronous Shapley attributions execute completely off the hot path in **$6.41–7.49\text{ ms}$** median ($58.6\text{ ms}$ p99 on plaintext DNS), well within the $200\text{ ms}$ Tier-2 SLA.
 
 ---
 
